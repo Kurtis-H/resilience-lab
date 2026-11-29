@@ -3,3 +3,5 @@ psycopg[binary]
 playwright
 pytest
 ruff
+mypy
+pip-audit
