@@ -18,6 +18,14 @@ from playwright.sync_api import sync_playwright
 
 from tests.conftest import wait_until_serving
 
+
+def _scalar(conn, sql, params=()):
+    """The one value a query returns (a row must come back)."""
+    row = conn.execute(sql, params).fetchone()
+    assert row is not None, sql
+    return row[0]
+
+
 pytestmark = pytest.mark.usefixtures("healthy_stack")
 
 
@@ -77,19 +85,21 @@ def test_dropped_database_connections_never_leave_half_an_order_or_no_answer(
     assert any(code != 201 for code in codes), f"control: the resets hit no order: {codes}"
 
     with psycopg.connect(database_url) as conn:
-        sold = conn.execute(
-            "SELECT count(*) FROM seats WHERE event_id = %s AND status = 'sold'", (event_id,)
-        ).fetchone()[0]
-        in_orders = conn.execute(
+        sold = _scalar(
+            conn, "SELECT count(*) FROM seats WHERE event_id = %s AND status = 'sold'", (event_id,)
+        )
+        in_orders = _scalar(
+            conn,
             "SELECT count(*) FROM order_items oi JOIN seats s ON s.id = oi.seat_id WHERE s.event_id = %s",
             (event_id,),
-        ).fetchone()[0]
-        empty_orders = conn.execute(
+        )
+        empty_orders = _scalar(
+            conn,
             "SELECT count(*) FROM orders o WHERE NOT EXISTS "
-            "(SELECT 1 FROM order_items oi WHERE oi.order_id = o.id)"
-        ).fetchone()[0]
+            "(SELECT 1 FROM order_items oi WHERE oi.order_id = o.id)",
+        )
         confirmed = [oid for _, oid in results if oid is not None]
-        found = conn.execute("SELECT count(*) FROM orders WHERE id = ANY(%s)", (confirmed,)).fetchone()[0]
+        found = _scalar(conn, "SELECT count(*) FROM orders WHERE id = ANY(%s)", (confirmed,))
     assert sold == in_orders, f"{sold} seats sold but {in_orders} in orders"
     assert empty_orders == 0, f"{empty_orders} orders with no seats"
     assert found == len(confirmed), "an order the API confirmed isn't in the database"
