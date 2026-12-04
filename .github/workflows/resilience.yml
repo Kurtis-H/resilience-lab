@@ -92,7 +92,7 @@ jobs:
           DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:15432/booking
         run: |
           pip install .
-          python -m app.seed --events 30 --seats 40 --users 200
+          python -m app.seed --events 30 --seats 40 --users 200 --demo-keys
           nohup uvicorn app.main:app --host 127.0.0.1 --port 8000 > ../api.log 2>&1 &
           for i in $(seq 1 60); do curl -sf "$API_URL/health" && exit 0; sleep 1; done
           cat ../api.log; exit 1
