@@ -37,7 +37,7 @@ jobs:
   experiments:
     name: Fault injection experiments
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     services:
       postgres:
         image: postgres:16
@@ -94,6 +94,7 @@ jobs:
           pip install .
           python -m app.seed --events 30 --seats 40 --users 200 --demo-keys
           nohup uvicorn app.main:app --host 127.0.0.1 --port 8000 > ../api.log 2>&1 &
+          echo $! > ../api.pid
           for i in $(seq 1 60); do curl -sf "$API_URL/health" && exit 0; sleep 1; done
           cat ../api.log; exit 1
       - name: Build and serve booking-web, connected through the api proxy
@@ -108,7 +109,16 @@ jobs:
           cat ../web.log; exit 1
       - run: python -m playwright install --with-deps chromium
       - name: Findings reproduce (or stay fixed), controls hold, the report matches
-        run: python -m pytest -v -s -p no:cacheprovider
+        run: python -m pytest -v -s -p no:cacheprovider --ignore=tests/test_chaos.py
+      - name: Chaos experiments (random faults under load, a database restart, a killed API)
+        env:
+          # CI's own Postgres service container, restarted mid-load by the test.
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          API_RESTART_CMD: bash scripts/restart_api.sh
+          API_DB_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:15432/booking
+          API_PROXY_URL: http://127.0.0.1:18000
+          CHAOS_SEED: ${{ github.run_id }}
+        run: python -m pytest -v -s -p no:cacheprovider tests/test_chaos.py
       - name: Evidence
         if: always()
         run: |
