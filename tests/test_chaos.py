@@ -325,16 +325,20 @@ def test_an_api_killed_mid_checkout_leaves_no_buyer_stuck(
         time.sleep(1.0)
         # The command comes from the CI workflow, never from a request.
         restart = shlex.split(os.environ["API_RESTART_CMD"])
-        try:
-            subprocess.run(restart, check=True, timeout=90)  # noqa: S603
-        finally:
-            toxi.reset()
+        process = subprocess.Popen(restart)  # noqa: S603
+        # The kill happens at once; lift the latency before the API starts up
+        # again, so its startup isn't what's being slowed.
+        time.sleep(0.8)
+        toxi.reset()
+        killed.append(process.wait(timeout=90))
 
+    killed: list[int] = []
     killer = threading.Thread(target=kill_soon)
     killer.start()
     with ThreadPoolExecutor(6) as pool:
         list(pool.map(lambda p: arrive_over(through_proxy, p, 6.0), purchases))
     killer.join()
+    assert killed == [0], f"control: the kill and restart script failed: {killed}"
     wait_until_serving(api, within=60)
     settle(through_proxy, purchases)
 
