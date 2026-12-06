@@ -2,17 +2,19 @@
 
 | | |
 |---|---|
-| Version | 1.1 (retest after remediation) |
-| Date | 27 November 2026 (assessment and retest) |
+| Version | 1.2 (chaos experiments) |
+| Date | 27 November 2026 (assessment and retest); 5 December 2026 (chaos experiments) |
 | Prepared by | Kurtis H |
 | Targets | Booking API ([api-performance-lab](https://github.com/Kurtis-H/api-performance-lab)) and web app ([booking-web](https://github.com/Kurtis-H/booking-web)) |
 | Approach | Fault injection with [Toxiproxy](https://github.com/Shopify/toxiproxy) and database locks, against the running stack in CI |
 
 ## 1. Executive summary
 
-The booking platform was run with its dependencies failing on purpose: the database refusing connections, answering slowly, dropping connections mid-request and staying locked, and the API going silent for the web app. **4 findings were raised: 1 High, 3 Medium and 0 Low.** Each is an automated experiment, so it can be rerun after a fix.
+The booking platform was run with its dependencies failing on purpose: the database refusing connections, answering slowly, dropping connections mid-request and staying locked, and the API going silent for the web app. **5 findings were raised: 1 High, 4 Medium and 0 Low.** Each is an automated experiment, so it can be rerun after a fix.
 
 **Retest (version 1.1):** all four findings are fixed and verified by rerunning their experiments. See [section 7](#7-retest).
+
+**Chaos experiments (version 1.2):** real load with faults coming and going at random, a database restart and an API killed mid-checkout. What every buyer was told matched the database, and no purchase became two orders, but a few buyers were left unable to retry (RL-05). Fixed and verified. See [section 8](#8-chaos-experiments).
 
 The most serious issue is that the API has no time limits. When another session locks a table, as a long migration would, requests that need it wait until the lock is released. Each one holds a worker thread and a database connection, so a lock that lasts long enough stalls the whole service (RL-01). The web app has the same gap: if the API stops answering, pages wait forever (RL-04).
 
@@ -60,6 +62,7 @@ Severity is rated on what a real deployment would suffer: High when one fault ca
 | RL-02 | A database outage returns a bare 500 | Medium | booking API | fixed (api-performance-lab#18) |
 | RL-03 | Nothing reports that the database is down | Medium | booking API | fixed (api-performance-lab#18) |
 | RL-04 | The web app waits forever on an API that doesn't answer | Medium | booking-web | fixed (booking-web#17) |
+| RL-05 | A buyer whose order died mid-checkout can't retry it for a day | Medium | booking API | fixed (api-performance-lab#68) |
 
 ## 5. Findings
 
@@ -119,6 +122,20 @@ Severity is rated on what a real deployment would suffer: High when one fault ca
 
 **Remediation.** Give every API request a time limit. On a timeout, show the usual load error, and for an order, say its outcome is unknown and point to "My orders" before trying again.
 
+### RL-05: A buyer whose order died mid-checkout can't retry it for a day
+
+**Medium** · booking API
+
+**Fault.** Random database and network faults, or the API killed, while buyers check out with Idempotency-Keys.
+
+**Expected.** Retrying with the same key places the order or returns it within a minute, never 'still being placed' indefinitely.
+
+**Observed.** Under 26 random faults in 2 minutes, with 80 buyers, 4 buyers got 409 "still being placed" on every retry (69 such answers) and never placed their order. Their requests had claimed the key and then died: the connection cut, or the database gone as the API tried to free the key. The claim stayed with no order, and keys are kept for a day.
+
+**Impact.** The buyer can't buy the seat they chose with that checkout, and the app keeps saying it's still being placed. A new checkout (a new key) would work, but nothing tells them to start one.
+
+**Remediation.** Treat a claim with no order that's older than any order can take (30 s: the statement timeout is 10 s) as abandoned, and let the next request with the same key and body take it over, guarded so the abandoned request can't touch the new claim.
+
 ## 6. What held up
 
 These experiments passed and are kept as tests in [`tests/test_controls.py`](tests/test_controls.py):
@@ -140,6 +157,20 @@ The fixes were retested on 27 November 2026 against `main` of both apps, by reru
 | RL-04 | [booking-web#17](https://github.com/Kurtis-H/booking-web/pull/17): every request has a 10 s limit. A timed-out or `503` order says its outcome is unknown and to check My orders | Silent API: the events page shows its error after about 21 s (10 s, one retry, 10 s), instead of loading forever |
 
 **Tightened control.** The dropped-connection experiment now also requires every order to get an answer: `201`, or `503` with `Retry-After`. Before the fix, some orders got a bare `500` and a few got no HTTP response at all. That is the RL-02 retest under real load.
+
+## 8. Chaos experiments
+
+Version 1.2 adds [`tests/test_chaos.py`](tests/test_chaos.py). Instead of one fault at a time on a quiet system, buyers check out the way the apps do (an `Idempotency-Key` per purchase, retrying with it when the outcome is unknown) while things break:
+
+| Experiment | What breaks | Steady state checked afterwards |
+|---|---|---|
+| Random faults under load | 80 buyers over about 2 minutes; faults chosen at random every few seconds from: database slowed, its connections reset, unreachable; buyers' answers cut off, stalled, slowed. The seed is the CI run id, so a run can be replayed | Every buyer was told the truth (an order they were told about exists; no order exists that they were told failed); no purchase became two orders; no seat sold twice or without an order; no empty order; everyone placed once the faults stopped |
+| Database restart | Postgres restarted (`docker restart`) 2 s into 30 checkouts | The same, and the API serves again by itself |
+| API killed | The API process killed with `SIGKILL` 2 s into 30 checkouts, then started again | The same, and no buyer left stuck |
+
+Each has a control: at least three faults were injected, or at least one order needed a retry, so a pass means the fault really met orders in flight.
+
+**Result.** No buyer was ever told something untrue, and no purchase was charged twice: the idempotency keys added in [api-performance-lab#64](https://github.com/Kurtis-H/api-performance-lab/pull/64) did their job under every fault. The one weakness was RL-05, found by the random-fault run and fixed in [api-performance-lab#68](https://github.com/Kurtis-H/api-performance-lab/pull/68). The experiments now require every buyer to have placed their order within a minute of the faults stopping.
 
 ## Appendix A: Reproducing the experiments
 
