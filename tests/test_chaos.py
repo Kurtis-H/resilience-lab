@@ -257,7 +257,7 @@ def _docker(*args: str) -> None:
 
 @pytest.mark.skipif(not os.environ.get("PG_CONTAINER"), reason="needs PG_CONTAINER (CI sets it)")
 def test_a_database_restart_mid_load_loses_nothing(
-    api: httpx.Client, through_proxy: httpx.Client, database_url: str, new_event
+    toxi, api: httpx.Client, through_proxy: httpx.Client, database_url: str, new_event
 ) -> None:
     event_id, seats = new_event(30)
     purchases = [Purchase(b, s) for b, s in zip(first_buyers(30, 1), seats, strict=True)]
@@ -266,11 +266,16 @@ def test_a_database_restart_mid_load_loses_nothing(
 
     def restart_soon() -> None:
         time.sleep(2.0)
+        # Slow the database first, so orders are mid-transaction when it goes.
+        toxi.toxic("db", "latency", latency=1500)
+        time.sleep(1.0)
         try:
             _docker("restart", "--time", "2", os.environ["PG_CONTAINER"])
             restarted.append("ok")
         except Exception as e:  # noqa: BLE001 - reported below, a thread can't fail the test
             restarted.append(f"{type(e).__name__}: {getattr(e, 'stderr', b'')!r} {e}")
+        finally:
+            toxi.reset()
 
     restarter = threading.Thread(target=restart_soon)
     restarter.start()
@@ -301,7 +306,7 @@ def test_a_database_restart_mid_load_loses_nothing(
 
 @pytest.mark.skipif(not os.environ.get("API_RESTART_CMD"), reason="needs API_RESTART_CMD (CI sets it)")
 def test_an_api_killed_mid_checkout_leaves_no_buyer_stuck(
-    api: httpx.Client, through_proxy: httpx.Client, database_url: str, new_event
+    toxi, api: httpx.Client, through_proxy: httpx.Client, database_url: str, new_event
 ) -> None:
     """SIGKILL, not a clean shutdown: requests in flight die with the process.
 
@@ -314,9 +319,16 @@ def test_an_api_killed_mid_checkout_leaves_no_buyer_stuck(
 
     def kill_soon() -> None:
         time.sleep(2.0)
+        # Slow the database first, so orders are mid-checkout (key claimed, seat
+        # locked, not committed) when the process dies, not between requests.
+        toxi.toxic("db", "latency", latency=1500)
+        time.sleep(1.0)
         # The command comes from the CI workflow, never from a request.
         restart = shlex.split(os.environ["API_RESTART_CMD"])
-        subprocess.run(restart, check=True, timeout=90)  # noqa: S603
+        try:
+            subprocess.run(restart, check=True, timeout=90)  # noqa: S603
+        finally:
+            toxi.reset()
 
     killer = threading.Thread(target=kill_soon)
     killer.start()
