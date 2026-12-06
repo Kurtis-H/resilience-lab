@@ -153,11 +153,28 @@ def first_buyers(n: int, start: int) -> list[str]:
     return [f"key-user-{i}" for i in range(start, start + n)]
 
 
+# A claim on an Idempotency-Key with no order is taken over once it's 30 s old
+# (RL-05, api-performance-lab#68): a buyer left by a dead request has to be able
+# to finish within a minute of the faults stopping.
+SETTLE_WITHIN = 60.0
+
+
 def settle(client: httpx.Client, purchases: list[Purchase]) -> None:
-    """After the faults: every unsettled purchase tries again with its key, as an app would."""
-    for p in purchases:
-        if p.outcome == "unsettled":
+    """After the faults: every unsettled purchase keeps trying with its key, as an app would."""
+    deadline = time.monotonic() + SETTLE_WITHIN
+    while time.monotonic() < deadline:
+        waiting = [p for p in purchases if p.outcome == "unsettled"]
+        if not waiting:
+            return
+        for p in waiting:
             buy(client, p)
+        time.sleep(2)
+
+
+def arrive_over(client: httpx.Client, p: Purchase, seconds: float) -> None:
+    """Buyers arrive spread over a few seconds, so a fault at 1-3 s meets orders in flight."""
+    time.sleep(random.uniform(0, seconds))  # noqa: S311 - arrival times, not a secret
+    buy(client, p)
 
 
 # --- 1. Random faults under load -----------------------------------------------
@@ -224,6 +241,8 @@ def test_random_faults_under_load_never_double_charge_or_lie(
     )
     assert len(schedule) >= 3, f"control: only {len(schedule)} faults were injected"
     assert not state["problems"], state["problems"]
+    stuck = [p for p in purchases if p.outcome == "unsettled"]
+    assert not stuck, f"RL-05: {len(stuck)} buyers left stuck: {stuck[0].attempts}"
     # Every seat is free to its one buyer: once the faults stop, all should be placed.
     assert state["outcomes"]["placed"] == len(purchases), dict(state["outcomes"])
 
@@ -244,13 +263,13 @@ def test_a_database_restart_mid_load_loses_nothing(
     purchases = [Purchase(b, s) for b, s in zip(first_buyers(30, 1), seats, strict=True)]
 
     def restart_soon() -> None:
-        time.sleep(1.0)
+        time.sleep(2.0)
         _docker("restart", "--time", "2", os.environ["PG_CONTAINER"])
 
     restarter = threading.Thread(target=restart_soon)
     restarter.start()
     with ThreadPoolExecutor(6) as pool:
-        list(pool.map(lambda p: buy(through_proxy, p), purchases))
+        list(pool.map(lambda p: arrive_over(through_proxy, p, 6.0), purchases))
     restarter.join()
     recovered_in = wait_until_serving(api, within=60)
     settle(through_proxy, purchases)
@@ -287,7 +306,7 @@ def test_an_api_killed_mid_checkout_leaves_no_buyer_stuck(
     purchases = [Purchase(b, s) for b, s in zip(first_buyers(30, 31), seats, strict=True)]
 
     def kill_soon() -> None:
-        time.sleep(1.0)
+        time.sleep(2.0)
         # The command comes from the CI workflow, never from a request.
         restart = shlex.split(os.environ["API_RESTART_CMD"])
         subprocess.run(restart, check=True, timeout=90)  # noqa: S603
@@ -295,7 +314,7 @@ def test_an_api_killed_mid_checkout_leaves_no_buyer_stuck(
     killer = threading.Thread(target=kill_soon)
     killer.start()
     with ThreadPoolExecutor(6) as pool:
-        list(pool.map(lambda p: buy(through_proxy, p), purchases))
+        list(pool.map(lambda p: arrive_over(through_proxy, p, 6.0), purchases))
     killer.join()
     wait_until_serving(api, within=60)
     settle(through_proxy, purchases)
@@ -312,5 +331,6 @@ def test_an_api_killed_mid_checkout_leaves_no_buyer_stuck(
         ],
     )
     assert not state["problems"], state["problems"]
-    assert not stuck, f"{len(stuck)} buyers still can't place their order: {stuck[0].attempts}"
+    assert not stuck, f"RL-05: {len(stuck)} buyers still can't place their order: {stuck[0].attempts}"
+    assert any(p.attempts.total() > 1 for p in purchases), "control: the kill didn't touch any order"
     assert state["outcomes"]["placed"] == len(purchases), dict(state["outcomes"])

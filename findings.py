@@ -76,6 +76,22 @@ FINDINGS = [
         status="fixed",
         fixed_in="booking-web#17",
     ),
+    Finding(
+        id="RL-05",
+        title="A buyer whose order died mid-checkout can't retry it for a day",
+        severity="Medium",
+        component="booking API",
+        fault=(
+            "Random database and network faults, or the API killed, "
+            "while buyers check out with Idempotency-Keys"
+        ),
+        expected=(
+            "Retrying with the same key places the order or returns it within a minute, "
+            "never 'still being placed' indefinitely"
+        ),
+        status="fixed",
+        fixed_in="api-performance-lab#68",
+    ),
 ]
 
 BY_ID = {f.id: f for f in FINDINGS}
