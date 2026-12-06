@@ -262,15 +262,22 @@ def test_a_database_restart_mid_load_loses_nothing(
     event_id, seats = new_event(30)
     purchases = [Purchase(b, s) for b, s in zip(first_buyers(30, 1), seats, strict=True)]
 
+    restarted: list[str] = []
+
     def restart_soon() -> None:
         time.sleep(2.0)
-        _docker("restart", "--time", "2", os.environ["PG_CONTAINER"])
+        try:
+            _docker("restart", "--time", "2", os.environ["PG_CONTAINER"])
+            restarted.append("ok")
+        except Exception as e:  # noqa: BLE001 - reported below, a thread can't fail the test
+            restarted.append(f"{type(e).__name__}: {getattr(e, 'stderr', b'')!r} {e}")
 
     restarter = threading.Thread(target=restart_soon)
     restarter.start()
     with ThreadPoolExecutor(6) as pool:
         list(pool.map(lambda p: arrive_over(through_proxy, p, 6.0), purchases))
     restarter.join()
+    assert restarted == ["ok"], f"control: Postgres wasn't restarted: {restarted}"
     recovered_in = wait_until_serving(api, within=60)
     settle(through_proxy, purchases)
 
