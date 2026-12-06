@@ -74,7 +74,8 @@ def buy(client: httpx.Client, p: Purchase) -> None:
             p.attempts[type(e).__name__] += 1  # lost: it may or may not have gone through
             time.sleep(0.3)
             continue
-        p.attempts[str(r.status_code)] += 1
+        still_placing = r.status_code == 409 and "still being placed" in r.text
+        p.attempts["409 still being placed" if still_placing else str(r.status_code)] += 1
         if r.status_code == 201:
             p.order_ids.add(r.json()["id"])
             p.outcome = "placed"
@@ -146,7 +147,9 @@ def through_proxy() -> Iterator[httpx.Client]:
         yield client
 
 
-def first_buyers(n: int, start: int = 140) -> list[str]:
+def first_buyers(n: int, start: int) -> list[str]:
+    """Seeded buyers (CI seeds key-user-1 to key-user-200), a range per experiment."""
+    assert start >= 1 and start + n - 1 <= 200, "only key-user-1 to key-user-200 exist"
     return [f"key-user-{i}" for i in range(start, start + n)]
 
 
@@ -175,7 +178,7 @@ def test_random_faults_under_load_never_double_charge_or_lie(
     seed = int(os.environ.get("CHAOS_SEED", datetime.now(UTC).strftime("%Y%m%d")))
     rng = random.Random(seed)  # noqa: S311 - a replayable fault schedule, not a secret
     event_id, seats = new_event(80)
-    purchases = [Purchase(b, s) for b, s in zip(first_buyers(80), seats, strict=True)]
+    purchases = [Purchase(b, s) for b, s in zip(first_buyers(80, 101), seats, strict=True)]
     pace = random.Random(seed + 1)  # noqa: S311 - buyers arrive over time
 
     schedule: list[str] = []
@@ -238,7 +241,7 @@ def test_a_database_restart_mid_load_loses_nothing(
     api: httpx.Client, through_proxy: httpx.Client, database_url: str, new_event
 ) -> None:
     event_id, seats = new_event(30)
-    purchases = [Purchase(b, s) for b, s in zip(first_buyers(30, 180), seats, strict=True)]
+    purchases = [Purchase(b, s) for b, s in zip(first_buyers(30, 1), seats, strict=True)]
 
     def restart_soon() -> None:
         time.sleep(1.0)
@@ -281,7 +284,7 @@ def test_an_api_killed_mid_checkout_leaves_no_buyer_stuck(
     the order (or return it), not answer "still being placed" forever.
     """
     event_id, seats = new_event(30)
-    purchases = [Purchase(b, s) for b, s in zip(first_buyers(30, 210), seats, strict=True)]
+    purchases = [Purchase(b, s) for b, s in zip(first_buyers(30, 31), seats, strict=True)]
 
     def kill_soon() -> None:
         time.sleep(1.0)
